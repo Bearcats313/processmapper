@@ -5,107 +5,139 @@ import ELK from 'elkjs/lib/elk.bundled.js';
 
 const elk = new ELK();
 
-// ... (Keep your existing elkGraph JSON exactly as it is, including the width: 1000)
-const elkGraph = {
-  id: "root",
-  layoutOptions: {
-    "elk.algorithm": "layered",
-    "elk.direction": "DOWN",
-    "elk.edgeRouting": "ORTHOGONAL",
-    "elk.hierarchyHandling": "INCLUDE_CHILDREN",
-    "elk.spacing.nodeNode": "40"
-  },
-  children: [
-    {
-      id: "lane_ipm",
-      width: 1000, // Forces the full row width
-      layoutOptions: { 
-        "elk.algorithm": "layered",
-        "elk.direction": "RIGHT", 
-        "elk.padding": "[top=60,left=20,bottom=20,right=20]" 
-      },
-      labels: [{ text: "IPM" }],
-      children: [
-        { id: "ready_install", width: 140, height: 60, labels: [{ text: "Ready for install" }], shape: "pill" },
-        { id: "create_sys_asset", width: 180, height: 80, labels: [{ text: "Creates 'System' asset" }] },
-        { id: "create_main_wo", width: 180, height: 80, labels: [{ text: "Creates main work order\nwith service appointment" }] },
-        { id: "ipm_reviews", width: 180, height: 80, labels: [{ text: "IPM reviews information" }] },
-        { id: "case_closed", width: 140, height: 60, labels: [{ text: "Case closed" }], shape: "pill" }
-      ]
-    },
-    {
-      id: "lane_system",
-      width: 1000,
-      layoutOptions: { 
-        "elk.algorithm": "layered",
-        "elk.direction": "RIGHT",
-        "elk.padding": "[top=60,left=20,bottom=20,right=20]" 
-      },
-      labels: [{ text: "System" }],
-      children: [
-        { id: "warranty_update", width: 200, height: 80, labels: [{ text: "Warranty end dates updated\n(max 15 mo. From shipment*)" }] },
-        { id: "system_config", width: 200, height: 80, labels: [{ text: "System config updated with all\nassets on startup work orders" }] }
-      ]
-    },
-    {
-      id: "lane_fse",
-      width: 1000,
-      layoutOptions: { 
-        "elk.algorithm": "layered",
-        "elk.direction": "RIGHT",
-        "elk.padding": "[top=60,left=20,bottom=20,right=20]" 
-      },
-      labels: [{ text: "FSE / Service Resource" }],
-      children: [
-        { id: "arrives_site", width: 200, height: 80, labels: [{ text: "Arrives on site -\nservice appointment to In Progress" }] },
-        { id: "unboxes", width: 180, height: 80, labels: [{ text: "Unboxes all assets" }] },
-        { id: "child_wo", width: 200, height: 80, labels: [{ text: "Creates additional 'child' work\norders - one per serialized asset" }] },
-        { id: "conducts_install", width: 180, height: 80, labels: [{ text: "Conducts installation" }], shape: "dashed" },
-        { id: "completes_service", width: 180, height: 80, labels: [{ text: "Completes service\nappointment / work orders" }] }
-      ]
-    }
-  ],
-  edges: [
-    { id: "e1", sources: ["ready_install"], targets: ["create_sys_asset"] },
-    { id: "e2", sources: ["create_sys_asset"], targets: ["create_main_wo"] },
-    { id: "e_end", sources: ["ipm_reviews"], targets: ["case_closed"] },
-    { id: "e3", sources: ["arrives_site"], targets: ["unboxes"] },
-    { id: "e4", sources: ["unboxes"], targets: ["child_wo"] },
-    { id: "e5", sources: ["child_wo"], targets: ["conducts_install"] },
-    { id: "e6", sources: ["conducts_install"], targets: ["completes_service"] },
-    { id: "e7", sources: ["warranty_update"], targets: ["system_config"] },
-    { id: "cross1", sources: ["create_main_wo"], targets: ["arrives_site"] },
-    { id: "cross2", sources: ["completes_service"], targets: ["ipm_reviews"] },
-    { id: "cross3", sources: ["completes_service"], targets: ["warranty_update"] }
-  ]
-};
+// --- 1. THE TEXT PARSER ---
+function parseTextToElk(text) {
+  const lanes = {}; 
+  const nodes = {}; 
+  const edges = []; 
+  let currentLane = "Default";
 
+  // Helper to turn "Ready for install!" into a safe ID "ready_for_install"
+  const getId = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, '_');
+
+  const lines = text.split('\n');
+  lines.forEach(line => {
+    line = line.trim();
+    if (!line || line.startsWith('//')) return; // Skip empty lines and comments
+
+    // Check for Lane declaration: Lane IPM {
+    const laneMatch = line.match(/^Lane\s+(.+)\s*\{?$/i);
+    if (laneMatch) {
+      currentLane = laneMatch[1].trim();
+      if (!lanes[currentLane]) lanes[currentLane] = [];
+      return;
+    }
+    if (line === '}') {
+      currentLane = "Default";
+      return;
+    }
+
+    // Check for connections: [Source] -> (Target)
+    const edgeRegex = /([\[\(\{])(.*?)([\]\)\}])\s*->\s*([\[\(\{])(.*?)([\]\)\}])/;
+    const match = line.match(edgeRegex);
+
+    if (match) {
+      const [ , srcOpen, srcLabel, , tgtOpen, tgtLabel ] = match;
+      const srcId = getId(srcLabel);
+      const tgtId = getId(tgtLabel);
+
+      // Determine shape based on the bracket type
+      const getShape = (char) => char === '(' ? 'pill' : char === '{' ? 'dashed' : 'box';
+
+      // Register Source Node
+      if (!nodes[srcId]) {
+        nodes[srcId] = { id: srcId, label: srcLabel.trim(), shape: getShape(srcOpen) };
+        if (currentLane !== "Default" && !lanes[currentLane].includes(srcId)) lanes[currentLane].push(srcId);
+      }
+      
+      // Register Target Node
+      if (!nodes[tgtId]) {
+        nodes[tgtId] = { id: tgtId, label: tgtLabel.trim(), shape: getShape(tgtOpen) };
+        if (currentLane !== "Default" && !lanes[currentLane].includes(tgtId)) lanes[currentLane].push(tgtId);
+      }
+
+      // Add Edge
+      edges.push({ id: `e_${srcId}_${tgtId}`, sources: [srcId], targets: [tgtId] });
+    }
+  });
+
+  // Build the final ELK JSON structure
+  const elkChildren = Object.keys(lanes).map((laneName) => ({
+    id: `lane_${getId(laneName)}`,
+    width: 1000,
+    layoutOptions: {
+      "elk.algorithm": "layered",
+      "elk.direction": "RIGHT",
+      "elk.padding": "[top=60,left=20,bottom=20,right=20]"
+    },
+    labels: [{ text: laneName }],
+    children: lanes[laneName].map(nodeId => {
+      const n = nodes[nodeId];
+      return {
+        id: n.id,
+        width: n.shape === 'pill' ? 140 : 180, 
+        height: n.shape === 'pill' ? 60 : 80,
+        labels: [{ text: n.label }],
+        shape: n.shape
+      };
+    })
+  }));
+
+  return {
+    id: "root",
+    layoutOptions: {
+      "elk.algorithm": "layered",
+      "elk.direction": "DOWN",
+      "elk.edgeRouting": "ORTHOGONAL",
+      "elk.hierarchyHandling": "INCLUDE_CHILDREN",
+      "elk.spacing.nodeNode": "40"
+    },
+    children: elkChildren,
+    edges: edges
+  };
+}
+
+
+// --- 2. THE REACT APPLICATION ---
 export default function App() {
   const [nodes, setNodes] = useState([]);
   const [edges, setEdges] = useState([]);
+  
+  // The default text loaded into the editor
+  const [editorText, setEditorText] = useState(`Lane IPM {
+  (Ready for install) -> [Creates System asset]
+  [Creates System asset] -> [Creates main work order]
+  [IPM reviews information] -> (Case closed)
+}
 
-  // --- NEW: Handlers to enable dragging ---
-  const onNodesChange = useCallback(
-    (changes) => setNodes((nds) => applyNodeChanges(changes, nds)),
-    [setNodes]
-  );
-  const onEdgesChange = useCallback(
-    (changes) => setEdges((eds) => applyEdgeChanges(changes, eds)),
-    [setEdges]
-  );
+Lane System {
+  [Warranty end dates updated] -> [System config updated]
+}
 
-  // --- NEW: Handler for clicking nodes ---
-  const onNodeClick = useCallback((event, node) => {
-    // Prevent clicking on the giant background swimlanes from triggering alerts
-    if (node.type !== 'group') {
-      alert(`SOP Action Triggered for:\n\n${node.data.label}`);
-    }
-  }, []);
+Lane FSE {
+  [Arrives on site] -> [Unboxes all assets]
+  [Unboxes all assets] -> [Creates child work orders]
+  {Conducts installation} -> [Completes service]
+}
 
+// Cross-lane connections
+[Creates main work order] -> [Arrives on site]
+[Completes service] -> [IPM reviews information]
+[Completes service] -> [Warranty end dates updated]`);
+
+  const onNodesChange = useCallback((changes) => setNodes((nds) => applyNodeChanges(changes, nds)), []);
+  const onEdgesChange = useCallback((changes) => setEdges((eds) => applyEdgeChanges(changes, eds)), []);
+
+  // Re-run ELK layout whenever the editor text changes
   useEffect(() => {
     const getLayout = async () => {
       try {
-        const layout = await elk.layout(elkGraph);
+        const generatedElkGraph = parseTextToElk(editorText);
+        
+        // If the parser didn't find any lanes yet, clear the canvas to prevent crash
+        if (!generatedElkGraph.children.length) return; 
+
+        const layout = await elk.layout(generatedElkGraph);
         const rfNodes = [];
 
         const processNode = (node, parentId = null) => {
@@ -123,7 +155,7 @@ export default function App() {
 
           if (parentId) {
             rfNode.parentNode = parentId;
-            rfNode.extent = 'parent'; // <-- This keeps dragged nodes locked inside their specific swimlane!
+            rfNode.extent = 'parent';
             rfNode.style = {
               width: node.width,
               height: node.height,
@@ -163,7 +195,7 @@ export default function App() {
 
         layout.children.forEach((child) => processNode(child));
 
-        const rfEdges = elkGraph.edges.map((edge) => ({
+        const rfEdges = generatedElkGraph.edges.map((edge) => ({
           id: edge.id,
           source: edge.sources[0],
           target: edge.targets[0],
@@ -179,22 +211,34 @@ export default function App() {
       }
     };
 
-    getLayout();
-  }, []);
+    // Debounce slightly to prevent lag while typing
+    const timer = setTimeout(() => getLayout(), 300);
+    return () => clearTimeout(timer);
+
+  }, [editorText]); // Trigger this effect whenever editorText changes
 
   return (
-    <div style={{ width: '100vw', height: '100vh', backgroundColor: '#f4f6f8' }}>
-      <ReactFlow 
-        nodes={nodes} 
-        edges={edges} 
-        onNodesChange={onNodesChange} // <-- Added dragging capability
-        onEdgesChange={onEdgesChange} 
-        onNodeClick={onNodeClick}     // <-- Added clicking capability
-        fitView
-      >
-        <Background color="#ccc" gap={20} />
-        <Controls />
-      </ReactFlow>
+    <div style={{ display: 'flex', width: '100vw', height: '100vh' }}>
+      
+      {/* LEFT COLUMN: TEXT EDITOR */}
+      <div style={{ width: '30%', height: '100%', borderRight: '2px solid #ccc', backgroundColor: '#1e1e1e', padding: '20px' }}>
+        <h3 style={{ color: '#fff', marginTop: 0, fontFamily: 'sans-serif' }}>Process Markup</h3>
+        <textarea 
+          style={{ width: '100%', height: 'calc(100% - 40px)', backgroundColor: '#1e1e1e', color: '#d4d4d4', border: 'none', outline: 'none', resize: 'none', fontFamily: 'monospace', fontSize: '14px', lineHeight: '1.5' }}
+          value={editorText}
+          onChange={(e) => setEditorText(e.target.value)}
+          spellCheck="false"
+        />
+      </div>
+
+      {/* RIGHT COLUMN: REACT FLOW CANVAS */}
+      <div style={{ width: '70%', height: '100%', backgroundColor: '#f4f6f8' }}>
+        <ReactFlow nodes={nodes} edges={edges} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} fitView>
+          <Background color="#ccc" gap={20} />
+          <Controls />
+        </ReactFlow>
+      </div>
+
     </div>
   );
 }
